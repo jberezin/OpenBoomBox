@@ -1,5 +1,7 @@
 # OpenBoombox
 
+![OpenBoombox: fully open source ESP32 Bluetooth and multiroom audio](social-preview.png)
+
 OpenBoombox is an **open-source project in progress** to create a customizable ESP32-powered boombox. It brings together hardware selection, enclosure designs, and our own firmware, built on the widely used audio libraries by [Phil Schatzmann](https://github.com/pschatzmann) and contributors.
 
 The images below are mockups of a modular three-piece design with detachable speaker pods and a central electronics unit.
