@@ -14,8 +14,8 @@ The images below are mockups of a modular three-piece design with detachable spe
 - **Modular enclosure:** A central electronics unit and two detachable speaker pods, joined with latches, alignment dowels, and magnetic connectors.
 - **Fabrication:** Parametric OpenSCAD designs for a full-CNC build, a hybrid CNC/router build, and a rear wire-pocket insert.
 - **Power:** The proposed parts list includes a 4S lithium-ion battery, charging components, and a 5 V converter for the AudioKit.
-- **Firmware:** Our PlatformIO firmware currently targets the ES8388 AudioKit and provides a Bluetooth A2DP audio sink named **OpenBoombox** and AudioKit LINE IN playback.
-- **Multiroom option:** Compatible hardware can run Squeezelite-ESP32 with Lyrion Music Server for synchronized audio across rooms, similar to a Sonos setup.
+- **Beginner-friendly Bluetooth:** Our PlatformIO firmware currently targets the ES8388 AudioKit and provides a Bluetooth A2DP audio sink named **OpenBoombox** and AudioKit LINE IN playback.
+- **Wi-Fi multiroom option:** Compatible hardware can run Squeezelite-ESP32 with Lyrion Music Server for synchronized audio across rooms, similar to a Sonos setup. This option involves more technical setup.
 
 ![Front view of the modular boombox design](image_c4bf55b7%20%281%29.jpg)
 
@@ -41,7 +41,7 @@ Open the designs in [OpenSCAD](https://openscad.org/), choose a `part` in the cu
 
 ## Firmware
 
-The firmware in [`src/main.cpp`](src/main.cpp) initializes the ES8388 AudioKit for 16-bit stereo input and output, sets its output volume to 75%, and starts a Bluetooth A2DP sink. Pair a phone or other Bluetooth audio source with **OpenBoombox** to stream audio.
+Our firmware in [`src/main.cpp`](src/main.cpp) is a beginner-friendly, Bluetooth-based option. It initializes the ES8388 AudioKit for 16-bit stereo input and output, sets its output volume to 75%, and starts a Bluetooth A2DP sink. Pair a phone or other Bluetooth audio source with **OpenBoombox** to stream audio.
 
 Connect a stereo line-level source to the AudioKit's **LINE IN** jack (not the headphone output). Automatic source selection is enabled by default. Bluetooth takes priority while it is playing; otherwise, the boombox selects AUX when it detects audio. After three seconds of AUX silence it returns to Bluetooth standby. A connected but paused phone does not block AUX. KEY1 is disabled in automatic mode. AUX monitoring pauses during Bluetooth playback and resumes after a short delay when Bluetooth stops.
 
@@ -61,7 +61,7 @@ We are working on using the AudioKit's SD card to play Bluetooth connection and 
 
 ### Multiroom audio with Squeezelite-ESP32
 
-As an alternative to our firmware, compatible OpenBoombox hardware can run [Squeezelite-ESP32](https://github.com/sle118/squeezelite-esp32) and connect to a [Lyrion Music Server](https://lyrion.org/). This enables synchronized playback with other compatible players in different rooms, similar to a Sonos multiroom system.
+As an alternative to our Bluetooth firmware, compatible OpenBoombox hardware can run the Wi-Fi-based [Squeezelite-ESP32](https://github.com/sle118/squeezelite-esp32) firmware and connect to a [Lyrion Music Server](https://lyrion.org/). This enables synchronized playback with other compatible players in different rooms, similar to a Sonos multiroom system. Setting up the firmware, network, and server is better suited to technically adept users.
 
 Squeezelite-ESP32 is separate firmware: install and configure it for your board and audio hardware, and run Lyrion Music Server on your network. The Bluetooth/AUX firmware in this repository does not itself implement Squeezelite or multiroom synchronization.
 
