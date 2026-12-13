@@ -95,3 +95,7 @@ Our firmware is based on libraries by Phil Schatzmann and contributors:
 - [ESP32-A2DP](https://github.com/pschatzmann/ESP32-A2DP)
 
 PlatformIO retrieves these dependencies when building the project. Consult the individual projects for their documentation and license terms.
+
+## License
+
+OpenBoombox is licensed under the [GNU General Public License, version 3](LICENSE) (GPL-3.0). Third-party dependencies retain their own licenses.
