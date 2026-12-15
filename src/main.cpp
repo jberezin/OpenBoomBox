@@ -72,9 +72,35 @@ I2SCodecConfig audio_cfg;
 enum class Announcement : uint8_t { None, Connect, Disconnect };
 std::atomic<Announcement> pending_announcement{Announcement::None};
 std::atomic<bool> bluetooth_connected{false};
+bool announcements_enabled = false;
+
+bool beginSD() {
+  if (SD.begin(PIN_AUDIO_KIT_SD_CARD_CS)) return true;
+  // A software reset does not power-cycle the card; a second attempt recovers it.
+  SD.end();
+  delay(100);
+  return SD.begin(PIN_AUDIO_KIT_SD_CARD_CS);
+}
+
+// Announcements are optional: enable them only if the SD card has at least one
+// announcement file at startup.
+void detectAnnouncements() {
+  if (!beginSD()) {
+    Serial.println("No SD card found; announcements disabled");
+    return;
+  }
+  announcements_enabled = SD.exists("/poweron.mp3") ||
+                          SD.exists("/connect.mp3") ||
+                          SD.exists("/disconnect.mp3");
+  SD.end();
+  Serial.println(announcements_enabled
+                     ? "SD card announcements enabled"
+                     : "No announcement files on SD card; announcements disabled");
+}
 
 // Plays an MP3 from the SD card root. Callers after setup() must hold audio_mutex.
 void playAnnouncement(const char* path) {
+  if (!announcements_enabled) return;
   const I2SCodecConfig& cfg = audio_cfg;
   // Without PSRAM the MP3 decoder needs ~40 KB of internal RAM; running out
   // hangs the decoder or crashes the Bluetooth stack.
@@ -84,14 +110,7 @@ void playAnnouncement(const char* path) {
                   (unsigned)ESP.getFreeHeap(), path);
     return;
   }
-  bool sd_ready = SD.begin(PIN_AUDIO_KIT_SD_CARD_CS);
-  if (!sd_ready) {
-    // A software reset does not power-cycle the card; a second attempt recovers it.
-    SD.end();
-    delay(100);
-    sd_ready = SD.begin(PIN_AUDIO_KIT_SD_CARD_CS);
-  }
-  if (!sd_ready) {
+  if (!beginSD()) {
     Serial.printf("ERROR: SD card initialization failed; skipping %s\n", path);
     return;
   }
@@ -170,7 +189,7 @@ void playAnnouncement(const char* path) {
 
 void playPendingAnnouncement() {
   Announcement announcement = pending_announcement.exchange(Announcement::None);
-  if (announcement == Announcement::None) return;
+  if (announcement == Announcement::None || !announcements_enabled) return;
   xSemaphoreTake(audio_mutex, portMAX_DELAY);
   playAnnouncement(announcement == Announcement::Connect ? "/connect.mp3"
                                                          : "/disconnect.mp3");
@@ -259,6 +278,7 @@ void setup() {
   }
 
   audio_cfg = cfg;
+  detectAnnouncements();
   playAnnouncement("/poweron.mp3");
 
 #if AUTO_SWITCH
