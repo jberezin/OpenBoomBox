@@ -1,8 +1,12 @@
 #include <Arduino.h>
+#include <SPI.h>
+#include <SD.h>
 #include "AudioTools.h"
 #include "AudioTools/AudioLibs/AudioBoardStream.h"
+#include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "BluetoothA2DPSink.h"
 #include "freertos/semphr.h"
+#include <atomic>
 // Automatic source switching between Bluetooth and AUX (optional)
 #ifndef AUTO_SWITCH
 #define AUTO_SWITCH 1
@@ -37,6 +41,146 @@ class BluetoothOutput : public AudioOutput {
 BluetoothOutput bluetooth_output;
 BluetoothA2DPSink a2dp_sink(bluetooth_output);
 
+class AnnouncementOutput : public AudioOutput {
+ public:
+  void setAudioInfo(AudioInfo info) override {
+    format_ok = info.sample_rate == 44100 && info.channels == 2 &&
+                info.bits_per_sample == 16;
+    if (!format_ok) {
+      Serial.println("ERROR: Announcement must be 44.1 kHz, stereo, 16-bit audio");
+      failed = true;
+    }
+  }
+
+  size_t write(const uint8_t* data, size_t len) override {
+    if (!format_ok) return 0;
+    size_t written = kit.write(data, len);
+    if (written != len) failed = true;
+    bytes_written += written;
+    return written;
+  }
+
+  bool failed = false;
+  size_t bytes_written = 0;
+
+ private:
+  bool format_ok = false;
+};
+
+I2SCodecConfig audio_cfg;
+
+enum class Announcement : uint8_t { None, Connect, Disconnect };
+std::atomic<Announcement> pending_announcement{Announcement::None};
+std::atomic<bool> bluetooth_connected{false};
+
+// Plays an MP3 from the SD card root. Callers after setup() must hold audio_mutex.
+void playAnnouncement(const char* path) {
+  const I2SCodecConfig& cfg = audio_cfg;
+  // Without PSRAM the MP3 decoder needs ~40 KB of internal RAM; running out
+  // hangs the decoder or crashes the Bluetooth stack.
+  constexpr uint32_t min_free_heap_without_psram = 60000;
+  if (!psramFound() && ESP.getFreeHeap() < min_free_heap_without_psram) {
+    Serial.printf("ERROR: Not enough memory (%u bytes free, no PSRAM); skipping %s\n",
+                  (unsigned)ESP.getFreeHeap(), path);
+    return;
+  }
+  bool sd_ready = SD.begin(PIN_AUDIO_KIT_SD_CARD_CS);
+  if (!sd_ready) {
+    // A software reset does not power-cycle the card; a second attempt recovers it.
+    SD.end();
+    delay(100);
+    sd_ready = SD.begin(PIN_AUDIO_KIT_SD_CARD_CS);
+  }
+  if (!sd_ready) {
+    Serial.printf("ERROR: SD card initialization failed; skipping %s\n", path);
+    return;
+  }
+
+  File file = SD.open(path, FILE_READ);
+  if (!file || file.isDirectory()) {
+    Serial.printf("ERROR: Cannot open %s; skipping announcement\n", path);
+    SD.end();
+    return;
+  }
+
+  // Bluetooth may have switched the codec to another sample rate.
+  AudioInfo previous_info = kit.audioInfo();
+  AudioInfo announcement_info(44100, 2, 16);
+  bool restore_info = !(previous_info == announcement_info);
+  if (restore_info) kit.setAudioInfo(announcement_info);
+
+  AnnouncementOutput output;
+  MP3DecoderHelix mp3;
+  EncodedAudioStream decoder(&output, &mp3);
+  if (!decoder.begin() || !mp3.driver() || !*mp3.driver()) {
+    Serial.println("ERROR: MP3 decoder initialization failed");
+    file.close();
+    SD.end();
+    if (restore_info) kit.setAudioInfo(previous_info);
+    return;
+  }
+
+  Serial.printf("Playing %s\n", path);
+  uint8_t buffer[512];
+  bool success = true;
+  size_t remaining = file.size();
+  while (remaining > 0) {
+    size_t count = file.read(buffer, sizeof(buffer));
+    if (count == 0 || decoder.write(buffer, count) != count) {
+      Serial.printf("ERROR: Failed to read or decode %s\n", path);
+      success = false;
+      break;
+    }
+    remaining -= count;
+    if (output.failed) {
+      success = false;
+      break;
+    }
+  }
+  decoder.end();
+  file.close();
+  SD.end();
+
+  if (output.failed || output.bytes_written == 0) {
+    Serial.println("ERROR: Announcement could not be decoded or played completely");
+    success = false;
+  }
+
+  // Fill and drain the output DMA buffers before Bluetooth can write to them.
+  uint8_t silence[512] = {};
+  size_t dma_bytes = cfg.buffer_count * cfg.buffer_size * cfg.channels *
+                     (cfg.bits_per_sample / 8);
+  size_t silence_remaining = dma_bytes;
+  while (output.bytes_written > 0 && silence_remaining > 0) {
+    size_t count = min(silence_remaining, sizeof(silence));
+    if (kit.write(silence, count) != count) {
+      Serial.println("ERROR: Failed to drain startup audio");
+      success = false;
+      break;
+    }
+    silence_remaining -= count;
+  }
+  if (output.bytes_written > 0) {
+    delay((cfg.buffer_count * cfg.buffer_size * 1000UL + cfg.sample_rate - 1) /
+          cfg.sample_rate);
+  }
+  if (restore_info) kit.setAudioInfo(previous_info);
+  if (success) Serial.printf("Announcement %s finished\n", path);
+}
+
+void playPendingAnnouncement() {
+  Announcement announcement = pending_announcement.exchange(Announcement::None);
+  if (announcement == Announcement::None) return;
+  xSemaphoreTake(audio_mutex, portMAX_DELAY);
+  playAnnouncement(announcement == Announcement::Connect ? "/connect.mp3"
+                                                         : "/disconnect.mp3");
+#if AUTO_SWITCH
+  // Speaker sound picked up by the line input must not trigger AUX.
+  source_selector.restartSettle(millis());
+#endif
+  xSemaphoreGive(audio_mutex);
+}
+
 // Called with audio_mutex held so Bluetooth and AUX cannot write concurrently.
 void selectAux(bool selected) {
   if (selected == aux_selected) return;
@@ -61,18 +205,28 @@ void onBluetoothAudioStarting(esp_a2d_audio_state_t state, void*) {
 void onBluetoothAudioStopped(esp_a2d_audio_state_t state, void*) {
   if (state != ESP_A2D_AUDIO_STATE_STARTED) setBluetoothPlaying(false);
 }
+#endif
 
 void onBluetoothConnectionState(esp_a2d_connection_state_t state, void*) {
-  if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+  if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+    bluetooth_connected = true;
+    pending_announcement = Announcement::Connect;
+  } else if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+    // Failed reconnect attempts also report DISCONNECTED; only announce real drops.
+    if (bluetooth_connected.exchange(false)) {
+      pending_announcement = Announcement::Disconnect;
+    }
+#if AUTO_SWITCH
     setBluetoothPlaying(false);
+#endif
   }
 }
-#endif
 
 void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println("\n=== Starting AudioKit Bluetooth / AUX ===");
+  Serial.printf("PSRAM: %u bytes\n", (unsigned)ESP.getPsramSize());
 
   AudioToolsLogger.begin(Serial, AudioToolsLogLevel::Info);
   audio_mutex = xSemaphoreCreateMutex();
@@ -82,7 +236,7 @@ void setup() {
   }
 
   auto cfg = kit.defaultConfig(RXTX_MODE);
-  cfg.sd_active = false;
+  cfg.sd_active = true;
   cfg.input_device = ADC_INPUT_LINE2;
   cfg.sample_rate = 44100;
   cfg.channels = 2;
@@ -104,11 +258,14 @@ void setup() {
     while (true) delay(1000);
   }
 
+  audio_cfg = cfg;
+  playAnnouncement("/poweron.mp3");
+
 #if AUTO_SWITCH
   a2dp_sink.set_on_audio_state_changed(onBluetoothAudioStarting);
   a2dp_sink.set_on_audio_state_changed_post(onBluetoothAudioStopped);
-  a2dp_sink.set_on_connection_state_changed(onBluetoothConnectionState);
 #endif
+  a2dp_sink.set_on_connection_state_changed(onBluetoothConnectionState);
   a2dp_sink.start("OpenBoombox");
 #if AUTO_SWITCH
   Serial.println("=== READY: Automatic source selection ===");
@@ -118,6 +275,7 @@ void setup() {
 }
 
 void loop() {
+  playPendingAnnouncement();
 #if !AUTO_SWITCH
   constexpr unsigned long debounce_ms = 40;
   static bool last_reading = false;
@@ -157,6 +315,11 @@ void loop() {
   size_t count = kit.readBytes(reinterpret_cast<uint8_t*>(buffer), sizeof(buffer));
 #if AUTO_SWITCH
   source_selector.updateAux(buffer, count / sizeof(buffer[0]), millis());
+  if (source_selector.useAux() && !aux_selected) {
+    Serial.printf("AUX signal confirmed (level %u, threshold %u)\n",
+                  (unsigned)source_selector.lastLevel(),
+                  (unsigned)SourceSelector::aux_level_threshold);
+  }
   selectAux(source_selector.useAux());
 #endif
   if (aux_selected && count > 0 &&

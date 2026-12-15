@@ -43,11 +43,11 @@ Open the designs in [OpenSCAD](https://openscad.org/), choose a `part` in the cu
 
 Our firmware in [`src/main.cpp`](src/main.cpp) is a beginner-friendly, Bluetooth-based option. It initializes the ES8388 AudioKit for 16-bit stereo input and output, sets its output volume to 75%, and starts a Bluetooth A2DP sink. Pair a phone or other Bluetooth audio source with **OpenBoombox** to stream audio.
 
-Connect a stereo line-level source to the AudioKit's **LINE IN** jack (not the headphone output). Automatic source selection is enabled by default. Bluetooth takes priority while it is playing; otherwise, the boombox selects AUX when it detects audio. After three seconds of AUX silence it returns to Bluetooth standby. A connected but paused phone does not block AUX. KEY1 is disabled in automatic mode. AUX monitoring pauses during Bluetooth playback and resumes after a short delay when Bluetooth stops.
+Connect a stereo line-level source to the AudioKit's **LINE IN** jack (not the headphone output). Automatic source selection is enabled by default. Bluetooth takes priority while it is playing; otherwise, the boombox selects AUX when it detects audio for half a second. AUX stays muted until then, so short noise bursts are not played. Each time AUX is selected, the detected level is printed to the serial monitor. After three seconds of AUX silence it returns to Bluetooth standby. A connected but paused phone does not block AUX. KEY1 is disabled in automatic mode. AUX monitoring pauses during Bluetooth playback and resumes after a short delay when Bluetooth stops.
 
 For manual selection, set `AUTO_SWITCH` to `0` in [`src/main.cpp`](src/main.cpp) and recompile. Bluetooth is selected on startup; press **KEY1** to toggle between Bluetooth and AUX. Bluetooth stays connected in AUX mode, but its audio is not played or paused automatically.
 
-Automatic AUX detection measures audio level, not whether a cable is plugged in. Very quiet music may not trigger it, while noise may trigger it; short silent passages remain on AUX for three seconds. The detection threshold and timing constants are in [`src/source_selector.h`](src/source_selector.h).
+Automatic AUX detection measures audio level, not whether a cable is plugged in. Very quiet music may not trigger it, while noise may trigger it; short silent passages remain on AUX for three seconds. AUX detection ignores the first second after startup so codec power-up noise does not trigger it. The detection threshold and timing constants are in [`src/source_selector.h`](src/source_selector.h).
 
 The AudioKit's onboard GPIO 22 LED lights when AUX is selected and turns off in Bluetooth mode. It is on the AudioKit board, so it may not be visible when the enclosure is closed.
 
@@ -57,7 +57,9 @@ The firmware does not implement the DSP, other physical button controls, or Wi-F
 
 ### Work in progress
 
-We are working on using the AudioKit's SD card to play Bluetooth connection and disconnection announcements. This is not yet implemented in the checked-in firmware, which currently has SD support disabled.
+The boombox plays announcements from the SD card: `poweron.mp3` once at startup before Bluetooth starts, `connect.mp3` when a Bluetooth device connects, and `disconnect.mp3` when a connected device disconnects. An announcement briefly interrupts any Bluetooth or AUX audio, and AUX detection ignores the line input for one second afterward. Format a microSD card as FAT32, copy the files from [`assets/announcements`](assets/announcements) to the card's **root**, insert it, and restart the AudioKit. The supplied files are 44.1 kHz stereo MP3s; use the same format for replacements. Start with low amplifier volume. If the card or a file is missing, an error is printed to the serial monitor and the boombox continues without that announcement. The MP3 decoder uses the ESP32-A1S PSRAM (the serial monitor prints the PSRAM size at startup); if PSRAM is unavailable and memory is low while Bluetooth is connected, the announcement is skipped instead of risking a crash.
+
+On the AudioKit, SD uses GPIO 13, which is shared with KEY2. Ensure the board's SD-related switches are set for SD operation.
 
 ### Multiroom audio with Squeezelite-ESP32
 
@@ -93,6 +95,7 @@ Our firmware is based on libraries by Phil Schatzmann and contributors:
 - [arduino-audio-tools](https://github.com/pschatzmann/arduino-audio-tools)
 - [arduino-audio-driver](https://github.com/pschatzmann/arduino-audio-driver)
 - [ESP32-A2DP](https://github.com/pschatzmann/ESP32-A2DP)
+- [arduino-libhelix](https://github.com/pschatzmann/arduino-libhelix)
 
 PlatformIO retrieves these dependencies when building the project. Consult the individual projects for their documentation and license terms.
 
