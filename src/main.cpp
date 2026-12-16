@@ -5,17 +5,9 @@
 #include "AudioTools/AudioLibs/AudioBoardStream.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "BluetoothA2DPSink.h"
+#include "build_version.h"
 #include "freertos/semphr.h"
 #include <atomic>
-// Automatic source switching between Bluetooth and AUX (optional)
-#ifndef AUTO_SWITCH
-#define AUTO_SWITCH 1
-#endif
-
-#if AUTO_SWITCH
-#include "source_selector.h"
-SourceSelector source_selector;
-#endif
 
 AudioBoardStream kit(AudioKitEs8388V1);
 SemaphoreHandle_t audio_mutex = nullptr;
@@ -74,13 +66,7 @@ std::atomic<Announcement> pending_announcement{Announcement::None};
 std::atomic<bool> bluetooth_connected{false};
 bool announcements_enabled = false;
 
-bool beginSD() {
-  if (SD.begin(PIN_AUDIO_KIT_SD_CARD_CS)) return true;
-  // A software reset does not power-cycle the card; a second attempt recovers it.
-  SD.end();
-  delay(100);
-  return SD.begin(PIN_AUDIO_KIT_SD_CARD_CS);
-}
+bool beginSD() { return SD.begin(PIN_AUDIO_KIT_SD_CARD_CS); }
 
 // Announcements are optional: enable them only if the SD card has at least one
 // announcement file at startup.
@@ -193,10 +179,6 @@ void playPendingAnnouncement() {
   xSemaphoreTake(audio_mutex, portMAX_DELAY);
   playAnnouncement(announcement == Announcement::Connect ? "/connect.mp3"
                                                          : "/disconnect.mp3");
-#if AUTO_SWITCH
-  // Speaker sound picked up by the line input must not trigger AUX.
-  source_selector.restartSettle(millis());
-#endif
   xSemaphoreGive(audio_mutex);
 }
 
@@ -209,35 +191,21 @@ void selectAux(bool selected) {
   Serial.println(selected ? "Source: AUX" : "Source: Bluetooth");
 }
 
-#if AUTO_SWITCH
-void setBluetoothPlaying(bool playing) {
-  xSemaphoreTake(audio_mutex, portMAX_DELAY);
-  source_selector.setBluetoothPlaying(playing, millis());
-  selectAux(source_selector.useAux());
-  xSemaphoreGive(audio_mutex);
-}
-
-void onBluetoothAudioStarting(esp_a2d_audio_state_t state, void*) {
-  if (state == ESP_A2D_AUDIO_STATE_STARTED) setBluetoothPlaying(true);
-}
-
-void onBluetoothAudioStopped(esp_a2d_audio_state_t state, void*) {
-  if (state != ESP_A2D_AUDIO_STATE_STARTED) setBluetoothPlaying(false);
-}
-#endif
-
 void onBluetoothConnectionState(esp_a2d_connection_state_t state, void*) {
   if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
     bluetooth_connected = true;
+    xSemaphoreTake(audio_mutex, portMAX_DELAY);
+    selectAux(false);
+    xSemaphoreGive(audio_mutex);
     pending_announcement = Announcement::Connect;
   } else if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+    xSemaphoreTake(audio_mutex, portMAX_DELAY);
+    selectAux(true);
+    xSemaphoreGive(audio_mutex);
     // Failed reconnect attempts also report DISCONNECTED; only announce real drops.
     if (bluetooth_connected.exchange(false)) {
       pending_announcement = Announcement::Disconnect;
     }
-#if AUTO_SWITCH
-    setBluetoothPlaying(false);
-#endif
   }
 }
 
@@ -245,6 +213,8 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println("\n=== Starting AudioKit Bluetooth / AUX ===");
+  Serial.printf("Firmware build %s, compiled %s %s\n",
+                OPENBOOMBOX_BUILD_VERSION, __DATE__, __TIME__);
   Serial.printf("PSRAM: %u bytes\n", (unsigned)ESP.getPsramSize());
 
   AudioToolsLogger.begin(Serial, AudioToolsLogLevel::Info);
@@ -278,71 +248,29 @@ void setup() {
   }
 
   audio_cfg = cfg;
+  xSemaphoreTake(audio_mutex, portMAX_DELAY);
+  selectAux(true);
+  xSemaphoreGive(audio_mutex);
   detectAnnouncements();
   playAnnouncement("/poweron.mp3");
 
-#if AUTO_SWITCH
-  a2dp_sink.set_on_audio_state_changed(onBluetoothAudioStarting);
-  a2dp_sink.set_on_audio_state_changed_post(onBluetoothAudioStopped);
-#endif
   a2dp_sink.set_on_connection_state_changed(onBluetoothConnectionState);
   a2dp_sink.start("OpenBoombox");
-#if AUTO_SWITCH
-  Serial.println("=== READY: Automatic source selection ===");
-#else
-  Serial.println("=== READY: Bluetooth selected; press KEY1 for AUX ===");
-#endif
+  Serial.println("=== READY: AUX selected unless Bluetooth is connected ===");
 }
 
 void loop() {
   playPendingAnnouncement();
-#if !AUTO_SWITCH
-  constexpr unsigned long debounce_ms = 40;
-  static bool last_reading = false;
-  static bool button_pressed = false;
-  static unsigned long changed_at = 0;
-  bool reading = kit.board().isKeyPressed(1);
-  unsigned long now = millis();
-
-  if (reading != last_reading) {
-    last_reading = reading;
-    changed_at = now;
-  }
-  if (reading != button_pressed && now - changed_at >= debounce_ms) {
-    button_pressed = reading;
-    if (button_pressed) {
-      xSemaphoreTake(audio_mutex, portMAX_DELAY);
-      selectAux(!aux_selected);
-      xSemaphoreGive(audio_mutex);
-    }
-  }
-
-  if (!aux_selected) {
-    delay(5);
-    return;
-  }
-#endif
 
   int16_t buffer[256];
   xSemaphoreTake(audio_mutex, portMAX_DELAY);
-#if AUTO_SWITCH
-  if (!source_selector.shouldMonitorAux()) {
+  if (!aux_selected) {
     xSemaphoreGive(audio_mutex);
-    delay(20);
+    delay(5);
     return;
   }
-#endif
   size_t count = kit.readBytes(reinterpret_cast<uint8_t*>(buffer), sizeof(buffer));
-#if AUTO_SWITCH
-  source_selector.updateAux(buffer, count / sizeof(buffer[0]), millis());
-  if (source_selector.useAux() && !aux_selected) {
-    Serial.printf("AUX signal confirmed (level %u, threshold %u)\n",
-                  (unsigned)source_selector.lastLevel(),
-                  (unsigned)SourceSelector::aux_level_threshold);
-  }
-  selectAux(source_selector.useAux());
-#endif
-  if (aux_selected && count > 0 &&
+  if (count > 0 &&
       kit.write(reinterpret_cast<const uint8_t*>(buffer), count) != count) {
     Serial.println("ERROR: Failed to write all AUX audio");
   }
